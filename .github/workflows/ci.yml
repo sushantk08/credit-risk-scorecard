@@ -1,0 +1,139 @@
+name: ci
+
+# Two jobs, deliberately.
+#
+# `core` is the required one. The README promises the pipeline runs on pandas and
+# numpy alone, with scikit-learn, MLflow and FastAPI degrading gracefully, so the
+# required job installs exactly that minimum and proves the promise. If this goes
+# red, the claim in the README is false.
+#
+# `optional-extras` installs the full requirements.txt and is allowed to fail. A
+# break there means a version of scikit-learn or MLflow moved under us, which is
+# worth knowing about but says nothing about whether the project works — the
+# fallbacks exist precisely so that case stays non-fatal.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core:
+    name: core (pandas + numpy only)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install the minimum the pipeline claims to need
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pandas>=2.0" "numpy>=1.24" "pytest>=7.4"
+
+      - name: Confirm the fallbacks are the code path under test
+        run: |
+          python - <<'PY'
+          for mod in ("sklearn", "mlflow", "fastapi"):
+              try:
+                  __import__(mod)
+              except ImportError:
+                  print(f"{mod}: absent, as this job intends")
+              else:
+                  raise SystemExit(f"{mod} is installed; this job must test the fallback path")
+          PY
+
+      - name: SQLite supports window functions
+        run: python -c "from src.features import sqlite_supports_windows as s; assert s()"
+
+      - name: Tests
+        run: pytest tests -q
+
+      - name: Tests again via the bundled runner (works with no pytest at all)
+        run: python scripts/selftest.py
+
+      # A green test run only says the tests agree with the code. This says they
+      # would notice if the code were wrong.
+      - name: Mutation harness — leakage tests must fail on leakage
+        run: python scripts/mutate.py
+
+      # Synthetic data, so CI never needs a credentialed download. Proves the code
+      # path works; produces nothing reportable.
+      - name: Smoke-train on the synthetic fixture
+        run: python -m src.train --dataset fixture --no-mlflow --out artifacts
+
+      - name: The synthetic run must label itself unreportable
+        run: |
+          python - <<'PY'
+          import json
+          m = json.load(open("artifacts/metrics.json"))
+          assert "FIXTURE_DO_NOT_REPORT" in m, "synthetic run must be labelled"
+          print("fixture guard present")
+          PY
+
+      - name: The metrics reporter must refuse synthetic numbers
+        run: |
+          set +e
+          python scripts/report_metrics.py --artifacts artifacts
+          code=$?
+          set -e
+          test "$code" -eq 2 || { echo "expected refusal exit code 2, got $code"; exit 1; }
+
+      # The README quotes measured numbers. This regenerates them from the run
+      # above and fails if the file has drifted - which it has done twice, both
+      # times caught by a reader rather than by CI.
+      - name: README numbers match the run that produced them
+        run: python scripts/readme_claims.py --artifacts artifacts --check
+
+      - name: Scoring service loads the trained model
+        run: python -m src.serve
+
+  optional-extras:
+    name: optional extras (full requirements — allowed to fail)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install everything
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Tests with scikit-learn present
+        run: pytest tests -q
+
+      # No --no-mlflow here, deliberately: this is the only place the tracking
+      # code runs at all. The required job passes --no-mlflow, so a break in the
+      # MLflow path would otherwise never be executed by CI and the claim that
+      # this job covers it would be empty.
+      - name: Train with the challenger model and MLflow logging enabled
+        run: python -m src.train --dataset fixture --out artifacts
+
+      - name: MLflow actually recorded the run
+        run: |
+          python - <<'PY'
+          import json
+          m = json.load(open("artifacts/metrics.json"))
+          assert m["challenger_trained"], "sklearn is installed; the challenger must train"
+          assert m["mlflow_logged"], "mlflow is installed; the run must be logged"
+          print("challenger trained and run logged")
+          PY
+
+      - name: Scoring service loads the trained model
+        run: python -m src.serve
